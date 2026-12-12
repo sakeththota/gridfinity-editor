@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Core tests · Gridfinity Layouts</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; max-width: 760px; margin: 24px auto; padding: 0 16px; }
+    li { list-style: none; margin: 2px 0; }
+    .pass::before { content: "PASS  "; color: #2f9a5b; font-weight: 700; }
+    .fail::before { content: "FAIL  "; color: #d3382f; font-weight: 700; }
+    .fail span { display: block; margin-left: 3.2em; color: #d3382f; }
+    ul { padding: 0; }
+  </style>
+</head>
+<body>
+  <h1>Core tests</h1>
+  <p id="summary">Running…</p>
+  <ul id="results"></ul>
+  <script type="module">
+    import { run } from './harness.js';
+    const summary = document.getElementById('summary');
+    try {
+      await import('./core.test.js');
+      const results = await run();
+      const list = document.getElementById('results');
+      for (const result of results) {
+        const item = document.createElement('li');
+        item.className = result.ok ? 'pass' : 'fail';
+        item.textContent = result.name;
+        if (!result.ok) {
+          const detail = document.createElement('span');
+          detail.textContent = result.error;
+          item.append(detail);
+        }
+        list.append(item);
+      }
+      const failed = results.filter((r) => !r.ok).length;
+      summary.textContent = failed ? `${failed} of ${results.length} tests failed` : `All ${results.length} tests passed`;
+      document.title = (failed ? 'FAILED' : 'PASSED') + ' · core tests';
+      window.testResults = results;
+    } catch (error) {
+      summary.textContent = `Could not run the tests: ${error.message}`;
+    }
+  </script>
+</body>
+</html>

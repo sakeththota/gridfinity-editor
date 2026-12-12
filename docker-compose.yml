@@ -1,0 +1,17 @@
+services:
+  gridfinity:
+    build: .
+    image: gridfinity-layout-editor
+    container_name: gridfinity-layout-editor
+    restart: unless-stopped
+    ports:
+      # Host port is set in .env (GRIDFINITY_PORT); the app listens on 8080 inside.
+      - "${GRIDFINITY_PORT:-8080}:8080"
+    volumes:
+      - gridfinity-data:/data
+      # To keep the data in a folder instead, replace the line above with:
+      # - ./data:/data
+      # and make the folder writable for the container user: chown -R 1000:1000 data
+
+volumes:
+  gridfinity-data:

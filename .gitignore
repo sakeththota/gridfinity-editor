@@ -1,0 +1,21 @@
+# Saved layouts, presets and the bin file library. data/models alone is 100 MB+
+# of third-party 3MF files; all of this lives in ./data or the Docker volume.
+data/
+
+# Local settings (copy .env.example)
+.env
+
+# Backups made with the commands in the README
+gridfinity-backup*.tgz
+
+# Python
+__pycache__/
+*.pyc
+
+# Leftovers of an interrupted write
+*.tmp
+
+# OS and editors
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,6 @@
+# Only the server and the frontend go into the image.
+*
+!server
+!public
+public/tests
+**/__pycache__

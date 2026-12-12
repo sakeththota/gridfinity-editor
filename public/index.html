@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1c1f25" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Gridfinity Layouts</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/app.css">
+  <!-- Three.js is vendored (no CDN) and only fetched when the 3D view is opened. -->
+  <script type="importmap">{ "imports": { "three": "./vendor/three/three.module.js" } }</script>
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22">
+          <rect x="2" y="2" width="9" height="9" rx="2.2"/><rect x="13" y="2" width="9" height="9" rx="2.2" opacity=".55"/>
+          <rect x="2" y="13" width="9" height="9" rx="2.2" opacity=".55"/><rect x="13" y="13" width="9" height="9" rx="2.2"/>
+        </svg>
+        <span>Gridfinity</span>
+      </div>
+
+      <div class="doc" id="doc-info" hidden>
+        <input id="layout-name" class="layout-name" type="text" maxlength="80" aria-label="Layout name" spellcheck="false" autocomplete="off">
+        <button id="grid-chip" class="chip" type="button" title="Grid settings"></button>
+        <button id="save-status" class="save-status" type="button" title="Save now (Ctrl+S)"></button>
+      </div>
+
+      <div class="toolbar">
+        <button id="btn-undo" class="icon-btn" type="button" title="Undo (Ctrl+Z)" aria-label="Undo"></button>
+        <button id="btn-redo" class="icon-btn" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo"></button>
+        <div class="segmented" role="group" aria-label="View">
+          <button id="btn-2d" type="button" title="Top-down editor (V)">2D</button>
+          <button id="btn-3d" type="button" title="3D preview (V)">3D</button>
+        </div>
+        <button id="btn-baseplates" class="btn toggle" type="button" aria-pressed="false" aria-label="Baseplates"><span class="label">Baseplates</span></button>
+        <button id="btn-layouts" class="btn" type="button">Layouts</button>
+        <div class="menu-wrap">
+          <button id="btn-menu" class="icon-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="More actions"></button>
+          <div id="menu" class="menu" role="menu" hidden>
+            <button type="button" role="menuitem" data-action="new-layout">New layout…</button>
+            <button type="button" role="menuitem" data-action="layouts">Layouts…</button>
+            <button type="button" role="menuitem" data-action="grids">Grid presets…</button>
+            <button type="button" role="menuitem" data-action="turn-grid" data-needs-layout>Rotate or flip grid…</button>
+            <hr>
+            <button type="button" role="menuitem" data-action="import">Import layout (JSON)…</button>
+            <button type="button" role="menuitem" data-action="export-json" data-needs-layout>Export layout (JSON)</button>
+            <button type="button" role="menuitem" data-action="export-csv" data-needs-layout>Export print list (CSV)</button>
+            <button type="button" role="menuitem" data-action="bin-files">Bin files (3MF)…</button>
+            <hr>
+            <button type="button" role="menuitem" data-action="shortcuts">Keyboard shortcuts</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="workspace no-layout" id="workspace" data-tab="add">
+      <aside class="side left">
+        <section class="card" data-card="add">
+          <h2>Add bins</h2>
+          <div class="size-picker" id="size-picker" role="group" aria-label="Bin size, width by depth"></div>
+          <p class="caption" id="size-caption"></p>
+          <div class="field inline">
+            <span class="field-label">Height</span>
+            <span id="new-height"></span>
+            <span class="readout" id="new-height-mm"></span>
+          </div>
+          <div class="field inline">
+            <span class="field-label">Tab</span>
+            <span id="new-tab"></span>
+          </div>
+          <div class="field">
+            <span class="field-label">Color</span>
+            <div class="swatches" id="new-color"></div>
+          </div>
+          <p class="hint">Or drag across empty cells to draw a bin.</p>
+        </section>
+
+        <section class="card" data-card="bin">
+          <h2>Selected bin</h2>
+          <p class="hint" id="bin-none">Click a bin to select it. Drag it to move, drag a handle to resize.</p>
+          <div id="bin-form" hidden>
+            <div class="field inline"><span class="field-label">Width</span><span id="bin-w"></span></div>
+            <div class="field inline"><span class="field-label">Depth</span><span id="bin-d"></span></div>
+            <div class="field inline"><span class="field-label">Height</span><span id="bin-h"></span></div>
+            <p class="readout" id="bin-size"></p>
+            <p class="notice warn" id="bin-warning" hidden></p>
+            <p class="notice info" id="bin-seam" hidden></p>
+            <div class="field inline">
+              <span class="field-label">Tab</span>
+              <span id="bin-tab"></span>
+            </div>
+            <div class="field" id="bin-tab-wall-field">
+              <span class="field-label">Wall with the tab</span>
+              <span id="bin-tab-wall"></span>
+            </div>
+            <p class="readout" id="bin-file"></p>
+            <label class="field">
+              <span class="field-label">Label / contents</span>
+              <input id="bin-label" type="text" maxlength="80" placeholder="e.g. M3 screws" autocomplete="off">
+            </label>
+            <div class="field">
+              <span class="field-label">Color</span>
+              <div class="swatches" id="bin-color"></div>
+            </div>
+            <label class="field">
+              <span class="field-label">Note</span>
+              <textarea id="bin-note" rows="2" maxlength="500" placeholder="MakerWorld file, tab or no tab…"></textarea>
+            </label>
+            <div class="button-row">
+              <button id="bin-rotate" class="btn small" type="button" title="Rotate 90° (R)">Rotate</button>
+              <button id="bin-duplicate" class="btn small" type="button" title="Duplicate (D)">Duplicate</button>
+              <button id="bin-delete" class="btn small danger" type="button" title="Delete (Del)">Delete</button>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <section class="stage">
+        <div id="view-2d" class="view" hidden></div>
+        <div id="view-3d" class="view view-3d" hidden></div>
+        <div id="place-banner" class="place-banner" hidden>
+          <span id="place-text"></span>
+          <button id="btn-place-done" class="btn small" type="button">Done</button>
+        </div>
+        <div id="empty-state" class="empty-state">
+          <h1 id="empty-title">No layout open</h1>
+          <p id="empty-text">Create a layout on one of your grids, or open a saved one from Layouts.</p>
+          <button id="btn-first-layout" class="btn primary" type="button">New layout</button>
+        </div>
+      </section>
+
+      <aside class="side right">
+        <section class="card" data-card="list">
+          <div class="card-head">
+            <h2>Print list</h2>
+            <button id="btn-csv" class="btn small" type="button">Export CSV</button>
+          </div>
+          <p class="hint files-from">Files: <a id="reference-link" target="_blank" rel="noopener"></a></p>
+          <div class="stats" id="stats"></div>
+          <div id="warnings"></div>
+          <div id="print-list" class="print-list"></div>
+        </section>
+
+        <section class="card" data-card="plates">
+          <div class="card-head">
+            <h2>Print plates</h2>
+            <span id="plate-count" class="pill"></span>
+          </div>
+          <p class="hint" id="plate-summary"></p>
+          <div class="plate-actions">
+            <button id="btn-plates-3mf" class="btn small primary" type="button" title="One 3MF per plate, with the bins already arranged">Download plates (3MF)</button>
+            <button id="btn-bin-files" class="btn small" type="button">Bin files…</button>
+          </div>
+          <p class="readout" id="plate-files"></p>
+          <div id="plates" class="plates"></div>
+          <details class="printer">
+            <summary id="printer-summary">Printer</summary>
+            <div class="printer-fields">
+              <label class="field wide"><span class="field-label">Name</span><input id="printer-name" type="text" maxlength="60" autocomplete="off"></label>
+              <label class="field"><span class="field-label">Bed width (mm)</span><input id="printer-width" type="number" min="50" max="2000" step="1" inputmode="numeric"></label>
+              <label class="field"><span class="field-label">Bed depth (mm)</span><input id="printer-depth" type="number" min="50" max="2000" step="1" inputmode="numeric"></label>
+              <label class="field"><span class="field-label">Spacing (mm)</span><input id="printer-spacing" type="number" min="0" max="100" step="1" inputmode="numeric"></label>
+              <label class="field"><span class="field-label">Edge margin (mm)</span><input id="printer-margin" type="number" min="0" max="200" step="1" inputmode="numeric"></label>
+              <label class="check wide"><input id="printer-colors" type="checkbox"> Keep each color on its own plates</label>
+            </div>
+          </details>
+        </section>
+      </aside>
+
+      <nav class="tabs" id="tabs" role="tablist" aria-label="Panels">
+        <button type="button" role="tab" data-tab="add">Add</button>
+        <button type="button" role="tab" data-tab="bin">Bin</button>
+        <button type="button" role="tab" data-tab="list">Print list</button>
+        <button type="button" role="tab" data-tab="plates">Plates</button>
+      </nav>
+    </main>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>
