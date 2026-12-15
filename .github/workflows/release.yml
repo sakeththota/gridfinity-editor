@@ -1,0 +1,119 @@
+# Push to main: test, build and push the image, then hand the rollout to
+# Temporal. This job finishes in a minute or two; the rollout itself (deploys,
+# health checks, approval, rollback) runs in DeployWorkflow and reports back as
+# deploy/<target> commit statuses.
+#
+# Repository settings this reads:
+#   secrets.TEMPORAL_API_KEY     API key of a namespace-scoped service account
+#   vars.TEMPORAL_ADDRESS        <namespace>.<account>.tmprl.cloud:7233
+#   vars.TEMPORAL_NAMESPACE      <namespace>.<account>
+#   vars.APP_NAME                optional, defaults to the repo name
+#   vars.DEPLOY_MODE             "actions" or "local"
+#   vars.DEPLOY_TARGETS          JSON array, for example:
+#     [{"name":"staging","health_url":"https://staging.example.com/api/health"},
+#      {"name":"production","health_url":"https://example.com/api/health","require_approval":true}]
+name: release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "deployer/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP: ${{ vars.APP_NAME || github.event.repository.name }}
+
+jobs:
+  build:
+    name: Test, build and push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.pin.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # App-specific. For gridfinity-editor:
+      - name: Test
+        run: python3 -m unittest discover -s tests
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image name
+        id: name
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.name.outputs.name }}:${{ github.sha }}
+            ${{ steps.name.outputs.name }}:latest
+
+      # Deploy by digest, so every retry and rollback refers to exactly this build.
+      - name: Pin the image by digest
+        id: pin
+        run: echo "image=${{ steps.name.outputs.name }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+  handoff:
+    name: Start DeployWorkflow
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: temporalio/setup-temporal@v0
+
+      - name: Start the rollout in Temporal
+        env:
+          TEMPORAL_ADDRESS: ${{ vars.TEMPORAL_ADDRESS }}
+          TEMPORAL_NAMESPACE: ${{ vars.TEMPORAL_NAMESPACE }}
+          TEMPORAL_API_KEY: ${{ secrets.TEMPORAL_API_KEY }}
+          IMAGE: ${{ needs.build.outputs.image }}
+          MODE: ${{ vars.DEPLOY_MODE || 'actions' }}
+          TARGETS: ${{ vars.DEPLOY_TARGETS }}
+        run: |
+          input=$(jq -n \
+            --arg app "$APP" \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg sha "$GITHUB_SHA" \
+            --arg image "$IMAGE" \
+            --arg mode "$MODE" \
+            --arg ref "$GITHUB_REF_NAME" \
+            --argjson targets "$TARGETS" \
+            '{app: $app, repo: $repo, commit_sha: $sha, image: $image,
+              mode: $mode, ref: $ref, targets: $targets}')
+
+          # One workflow per commit. UseExisting makes a re-run of this job
+          # attach to a rollout that's still going instead of starting another.
+          workflow_id="deploy-${APP}-${GITHUB_SHA}"
+          temporal workflow start \
+            --type DeployWorkflow \
+            --task-queue deployments \
+            --workflow-id "$workflow_id" \
+            --id-conflict-policy UseExisting \
+            --input "$input"
+
+          {
+            echo "### Rollout handed to Temporal"
+            echo "Workflow ID: \`$workflow_id\`"
+            echo
+            echo "Progress shows up as \`deploy/<target>\` statuses on this commit."
+          } >> "$GITHUB_STEP_SUMMARY"

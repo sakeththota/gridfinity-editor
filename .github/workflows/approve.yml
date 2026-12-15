@@ -1,0 +1,65 @@
+# Approve or reject a target that DeployWorkflow is holding, from the Actions
+# tab (Run workflow). Anyone with write access to the repo can run this; your
+# GitHub username is recorded as the approver.
+name: approve
+run-name: "${{ inputs.decision }} ${{ inputs.target }} for ${{ inputs.sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of the release (shown on its deploy/<target> status)
+        required: true
+        type: string
+      target:
+        description: Environment waiting for approval
+        required: true
+        default: production
+        type: string
+      decision:
+        description: Decision
+        required: true
+        default: approve
+        type: choice
+        options: [approve, reject]
+      note:
+        description: Optional note
+        required: false
+        type: string
+
+permissions: {}
+
+env:
+  APP: ${{ vars.APP_NAME || github.event.repository.name }}
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: temporalio/setup-temporal@v0
+
+      - name: Send the decision to DeployWorkflow
+        env:
+          TEMPORAL_ADDRESS: ${{ vars.TEMPORAL_ADDRESS }}
+          TEMPORAL_NAMESPACE: ${{ vars.TEMPORAL_NAMESPACE }}
+          TEMPORAL_API_KEY: ${{ secrets.TEMPORAL_API_KEY }}
+          SHA: ${{ inputs.sha }}
+          TARGET: ${{ inputs.target }}
+          DECISION: ${{ inputs.decision }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          approve=false
+          if [ "$DECISION" = approve ]; then approve=true; fi
+          input=$(jq -n \
+            --arg target "$TARGET" \
+            --argjson approve "$approve" \
+            --arg by "$GITHUB_ACTOR" \
+            --arg note "$NOTE" \
+            '{target: $target, approve: $approve, by: $by, note: $note}')
+
+          # An Update, not a Signal: the workflow's validator answers right away,
+          # so a wrong SHA or target fails this job instead of vanishing.
+          temporal workflow update execute \
+            --workflow-id "deploy-${APP}-${SHA}" \
+            --name approve \
+            --input "$input"

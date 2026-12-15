@@ -1,0 +1,39 @@
+# Runs the deployer worker next to the app, for example on the NAS that hosts
+# gridfinity-editor. It only makes outbound connections (Temporal Cloud and
+# api.github.com), so nothing new is exposed to the internet.
+#
+# Put the values in a .env file next to this one, then:
+#   docker compose -f docker-compose.deployer.yml up -d
+services:
+  deployer:
+    # Built on the NAS from this repo's deployer/ folder: docker compose -f docker-compose.deployer.yml up -d --build
+    build: .
+    image: gridfinity-deployer:local
+    restart: unless-stopped
+    # Host networking, so a health_url of http://127.0.0.1:<port>/... reaches the
+    # app's published port instead of this container's own loopback.
+    network_mode: host
+    environment:
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS} # <namespace>.<account>.tmprl.cloud:7233
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE} # <namespace>.<account>
+      TEMPORAL_API_KEY: ${TEMPORAL_API_KEY} # Temporal Cloud API key of the deployer's service account
+      # Base of the links on deploy/<target> commit statuses.
+      TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
+      TASK_QUEUE: deployments
+      # Fine-grained token on the app repo: Actions and Commit statuses, read and write.
+      GITHUB_TOKEN: ${DEPLOYER_GITHUB_TOKEN}
+      # Local mode: the directory with the app's docker-compose.yml. It's
+      # mounted at the SAME path as on the host (below) so that compose
+      # resolves relative paths and the project name the same way you do.
+      # The app's compose folder on the NAS. Find it with:
+      #   docker inspect gridfinity-layout-editor --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}'
+      COMPOSE_DIR: ${APP_DIR}
+      COMPOSE_SERVICE: gridfinity
+    volumes:
+      # The Docker socket is root-equivalent on the host. See README.md.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${APP_DIR}:${APP_DIR}
+      # Only if the app's GHCR package is private: a Docker config holding a
+      # `docker login ghcr.io` (read:packages token). Pulls go through this
+      # container's Docker CLI, so a login on the host itself isn't used.
+      # - ./docker-config.json:/root/.docker/config.json:ro
