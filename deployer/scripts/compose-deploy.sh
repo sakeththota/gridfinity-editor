@@ -32,7 +32,10 @@ running_image() {
 switch_to() {
   # A shell variable beats .env in compose, so nothing is recorded until the
   # switch has worked.
-  APP_IMAGE=$1 docker compose pull "$service"
+  # Pull only if the image is missing: one built on the host is in no registry, so a rollback to it can't pull.
+  if ! docker image inspect "$1" >/dev/null 2>&1; then
+    APP_IMAGE=$1 docker compose pull "$service"
+  fi
   APP_IMAGE=$1 docker compose up -d --no-deps "$service"
   # Then keep the choice in .env, so a later manual `docker compose up -d` agrees.
   touch .env
