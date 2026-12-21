@@ -1,7 +1,9 @@
 services:
   gridfinity:
-    build: .
-    image: gridfinity-layout-editor
+    # The deployer (deployer/, DEPLOYING.md) sets APP_IMAGE to a digest-pinned
+    # build from GHCR and keeps it in .env. To run a local build instead:
+    #   docker build -t gridfinity-layout-editor . && APP_IMAGE=gridfinity-layout-editor docker compose up -d
+    image: ${APP_IMAGE:-ghcr.io/sakeththota/gridfinity-editor:latest}
     container_name: gridfinity-layout-editor
     restart: unless-stopped
     ports:

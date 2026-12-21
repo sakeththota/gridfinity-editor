@@ -5,6 +5,10 @@ data/
 # Local settings (copy .env.example)
 .env
 
+# Written by deployer/scripts/compose-deploy.sh on the host
+.previous-image
+.env.next
+
 # Backups made with the commands in the README
 gridfinity-backup*.tgz
 
@@ -19,3 +23,6 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+
+# Deployer secrets
+deployer/.env

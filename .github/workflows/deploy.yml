@@ -1,0 +1,89 @@
+# One deploy or rollback of one environment. DeployWorkflow dispatches this in
+# actions mode and polls the run until it finishes; you can also run it by hand.
+#
+# Each environment (Settings > Environments) holds:
+#   secrets.DEPLOY_HOST, secrets.DEPLOY_USER, secrets.DEPLOY_SSH_KEY
+#   secrets.DEPLOY_KNOWN_HOSTS   output of `ssh-keyscan <host>`, checked once by you
+#   vars.APP_DIR                 directory with the app's docker-compose.yml on the host
+#   vars.COMPOSE_SERVICE         service to deploy, e.g. gridfinity
+# Don't add required reviewers to these environments if DeployWorkflow already
+# asks for approval, or every deploy will be approved twice.
+name: deploy
+# DeployWorkflow finds a run it already dispatched by the ID in brackets.
+run-name: "${{ inputs.action }} ${{ inputs.environment }} [${{ inputs.dispatch_id }}]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy to
+        required: true
+        type: string
+      image:
+        description: Digest-pinned image (for rollback, the image being rolled back)
+        required: true
+        type: string
+      action:
+        description: deploy or rollback
+        required: true
+        default: deploy
+        type: string
+      dispatch_id:
+        description: Set by DeployWorkflow
+        required: false
+        default: manual
+        type: string
+
+permissions:
+  contents: read
+
+# One deploy per environment at a time; later ones wait their turn.
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: ${{ inputs.action }} ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check inputs
+        env:
+          ACTION: ${{ inputs.action }}
+          IMAGE: ${{ inputs.image }}
+        run: |
+          case "$ACTION" in
+            deploy|rollback) ;;
+            *) echo "action must be deploy or rollback, got $ACTION"; exit 1 ;;
+          esac
+          case "$IMAGE" in
+            *@sha256:*) ;;
+            *) echo "image must be digest-pinned (...@sha256:...), got $IMAGE"; exit 1 ;;
+          esac
+          # The image ends up in a remote shell command: allow reference characters only.
+          case "$IMAGE" in
+            *[!A-Za-z0-9._/:@-]*) echo "unexpected characters in image: $IMAGE"; exit 1 ;;
+          esac
+
+      - name: Run compose-deploy.sh on the host
+        env:
+          ACTION: ${{ inputs.action }}
+          IMAGE: ${{ inputs.image }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          APP_DIR: ${{ vars.APP_DIR || 'app' }}
+          SERVICE: ${{ vars.COMPOSE_SERVICE || 'app' }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd '$APP_DIR' && sh -s -- '$ACTION' '$IMAGE' '$SERVICE'" \
+            < deployer/scripts/compose-deploy.sh
