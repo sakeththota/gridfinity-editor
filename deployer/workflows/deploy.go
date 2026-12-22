@@ -20,13 +20,18 @@ import (
 )
 
 const (
-	// TaskQueue is where release.yml starts DeployWorkflow.
+	// TaskQueue is where release.yml sends releases unless the repository sets
+	// DEPLOY_TASK_QUEUE.
 	TaskQueue = "deployments"
 
 	// ApproveUpdate approves or rejects the target that is waiting for approval.
 	ApproveUpdate = "approve"
 	// StatusQuery returns the current DeployStatus.
 	StatusQuery = "status"
+	// SupersedeSignal carries the commit of a newer release. A rollout that is
+	// waiting for approval then stops, so an old approval can't undo a new
+	// release. ReleaseQueueWorkflow sends it.
+	SupersedeSignal = "supersede"
 
 	// ModeActions runs each deploy and rollback as a GitHub Actions run of
 	// deploy.yml and waits for it to finish.
@@ -35,6 +40,9 @@ const (
 	// target's task queue, for hosts GitHub's runners can't reach (a NAS, a
 	// home server). That worker only makes outbound connections.
 	ModeLocal = "local"
+
+	// oldApprovalTimeout only applies to rollouts that started with it.
+	oldApprovalTimeout = 72 * time.Hour
 
 	actionDeploy   = "deploy"
 	actionRollback = "rollback"
@@ -70,8 +78,6 @@ type DeployRequest struct {
 	// DeployWorkflowFile defaults to "deploy.yml".
 	DeployWorkflowFile string   `json:"deploy_workflow_file,omitempty"`
 	Targets            []Target `json:"targets"`
-	// ApprovalTimeout is how long a target waits for a decision; default "72h".
-	ApprovalTimeout string `json:"approval_timeout,omitempty"`
 	// SoakTime is how long to watch a healthy target before moving on:
 	// default "2m", "0s" to skip.
 	SoakTime string `json:"soak_time,omitempty"`
@@ -88,7 +94,8 @@ type Approval struct {
 // StepResult is what happened to one target.
 type StepResult struct {
 	Target string `json:"target"`
-	// Outcome is deployed, rolled-back, failed, rejected or approval-timeout.
+	// Outcome is deployed, rolled-back, failed, rejected or superseded, or
+	// approval-timeout for a rollout from before approvals waited without one.
 	Outcome string `json:"outcome"`
 	RunURL  string `json:"run_url,omitempty"`
 	Note    string `json:"note,omitempty"`
@@ -102,15 +109,15 @@ type DeployStatus struct {
 }
 
 // DeployWorkflow rolls req.Image out to each target in turn. It stops at the
-// first target that fails, is rejected, or times out waiting for approval.
+// first target that fails or is rejected, or when a newer release replaces one
+// that is still waiting for approval.
 func DeployWorkflow(ctx workflow.Context, req DeployRequest) (DeployStatus, error) {
 	req = withDefaults(req)
 	status := DeployStatus{Phase: "starting", Image: req.Image}
 	if err := validate(req); err != nil {
 		return status, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidRequest", nil)
 	}
-	approvalTimeout, _ := time.ParseDuration(req.ApprovalTimeout) // checked by validate
-	soak, _ := time.ParseDuration(req.SoakTime)
+	soak, _ := time.ParseDuration(req.SoakTime) // checked by validate
 
 	// awaiting is the target waiting for approval; the Update sets decision.
 	var awaiting string
@@ -152,34 +159,56 @@ func DeployWorkflow(ctx workflow.Context, req DeployRequest) (DeployStatus, erro
 		return status, err
 	}
 
+	var newer string
+	supersede := workflow.GetSignalChannel(ctx, SupersedeSignal)
+
 	for _, t := range req.Targets {
+		var approvedBy string
 		if t.RequireApproval {
 			awaiting, decision = t.Name, nil
 			status.Phase = "awaiting approval for " + t.Name
 			report(ctx, req, t, "pending", "waiting for approval")
 
-			decided, err := workflow.AwaitWithTimeout(ctx, approvalTimeout, func() bool { return decision != nil })
+			// Wait for as long as it takes. A newer release replaces this one,
+			// so an unanswered one doesn't pile up.
+			answered := func() bool {
+				supersede.ReceiveAsync(&newer)
+				return decision != nil || newer != ""
+			}
+			var err error
+			if workflow.GetVersion(ctx, "wait-without-timeout", workflow.DefaultVersion, 1) == workflow.DefaultVersion {
+				// Rollouts that began before this change already started a
+				// 72-hour timer, and keep it.
+				_, err = workflow.AwaitWithTimeout(ctx, oldApprovalTimeout, answered)
+			} else {
+				err = workflow.Await(ctx, answered)
+			}
 			awaiting = ""
 			if err != nil {
 				return status, err // the workflow was cancelled
 			}
-			if !decided || !decision.Approve {
+			// A decision counts even if a newer release arrived with it: the
+			// approver was told that it was accepted.
+			if decision == nil || !decision.Approve {
 				step := StepResult{
 					Target:  t.Name,
 					Outcome: "approval-timeout",
-					Note:    "no decision within " + approvalTimeout.String(),
+					Note:    "no decision within " + oldApprovalTimeout.String(),
 				}
-				if decided {
+				if decision != nil {
 					step.Outcome, step.Note = "rejected", rejection(*decision)
+				} else if newer != "" {
+					step.Outcome, step.Note = "superseded", supersededBy(newer)
 				}
 				report(ctx, req, t, "error", step.Note)
 				status.Steps = append(status.Steps, step)
 				status.Phase = "stopped before " + t.Name
 				return status, nil
 			}
+			approvedBy = decision.By
 		}
 
-		step, err := deployTarget(ctx, req, t, soak, &status)
+		step, err := deployTarget(ctx, req, t, approvedBy, soak, &status)
 		status.Steps = append(status.Steps, step)
 		if err != nil {
 			status.Phase = "failed at " + t.Name
@@ -193,11 +222,11 @@ func DeployWorkflow(ctx workflow.Context, req DeployRequest) (DeployStatus, erro
 
 // deployTarget deploys, verifies and soaks one target, and rolls it back if any
 // of that fails.
-func deployTarget(ctx workflow.Context, req DeployRequest, t Target, soak time.Duration, status *DeployStatus) (StepResult, error) {
+func deployTarget(ctx workflow.Context, req DeployRequest, t Target, approvedBy string, soak time.Duration, status *DeployStatus) (StepResult, error) {
 	status.Phase = "deploying " + t.Name
 	report(ctx, req, t, "pending", "deploying "+shortImage(req.Image))
 
-	runURL, err := runStep(ctx, req, t, actionDeploy)
+	runURL, err := runStep(ctx, req, t, actionDeploy, approvedBy)
 	if err == nil {
 		status.Phase = "verifying " + t.Name
 		err = verify(ctx, t)
@@ -220,7 +249,7 @@ func deployTarget(ctx workflow.Context, req DeployRequest, t Target, soak time.D
 	workflow.GetLogger(ctx).Error("Deploy failed, rolling back", "target", t.Name, "error", err)
 	status.Phase = "rolling back " + t.Name
 	rbCtx, _ := workflow.NewDisconnectedContext(ctx)
-	rbURL, rbErr := runStep(rbCtx, req, t, actionRollback)
+	rbURL, rbErr := runStep(rbCtx, req, t, actionRollback, "")
 
 	step := StepResult{Target: t.Name, Outcome: "rolled-back", RunURL: runURL, Note: err.Error()}
 	if rbURL != "" {
@@ -240,19 +269,39 @@ func deployTarget(ctx workflow.Context, req DeployRequest, t Target, soak time.D
 
 // runStep runs one deploy or rollback of target t and returns a link to the
 // GitHub Actions run (empty in local mode).
-func runStep(ctx workflow.Context, req DeployRequest, t Target, action string) (string, error) {
+func runStep(ctx workflow.Context, req DeployRequest, t Target, action, approvedBy string) (string, error) {
 	if req.Mode == ModeLocal {
+		// Rollouts that began before this change keep the old behaviour: they
+		// don't wait for a cancelled deploy to stop before rolling back.
+		waits := workflow.GetVersion(ctx, "wait-for-cancelled-deploy", workflow.DefaultVersion, 1) != workflow.DefaultVersion
+
+		retry := &temporal.RetryPolicy{MaximumAttempts: 3}
+		if action == actionRollback {
+			// Try harder to get back to a working version, for about four
+			// minutes. Not forever: a rollback that can't work would keep the
+			// release that fixes it waiting.
+			retry = &temporal.RetryPolicy{MaximumAttempts: 10, MaximumInterval: time.Minute}
+		}
 		lctx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 			TaskQueue:           t.TaskQueue,
 			StartToCloseTimeout: 20 * time.Minute,
 			HeartbeatTimeout:    time.Minute,
-			RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 3},
+			// Without this a cancelled deploy is still running when the
+			// rollback starts, and can go live after it.
+			WaitForCancellation: waits,
+			RetryPolicy:         retry,
+			Summary:             action + " " + t.Name,
 		})
 		var output string
 		err := workflow.ExecuteActivity(lctx, acts.RunCompose, activities.ComposeInput{
-			Action: action,
-			Image:  req.Image,
+			Action:     action,
+			Image:      req.Image,
+			ApprovedBy: approvedBy,
 		}).Get(ctx, &output)
+		if err == nil && waits {
+			// The deploy may finish before it hears about the cancellation.
+			err = ctx.Err()
+		}
 		return "", err
 	}
 
@@ -352,9 +401,6 @@ func withDefaults(r DeployRequest) DeployRequest {
 	if r.DeployWorkflowFile == "" {
 		r.DeployWorkflowFile = "deploy.yml"
 	}
-	if r.ApprovalTimeout == "" {
-		r.ApprovalTimeout = "72h"
-	}
 	if r.SoakTime == "" {
 		r.SoakTime = "2m"
 	}
@@ -376,9 +422,6 @@ func validate(r DeployRequest) error {
 		if t.Name == "" {
 			return errors.New("every target needs a name")
 		}
-	}
-	if _, err := time.ParseDuration(r.ApprovalTimeout); err != nil {
-		return fmt.Errorf("approval_timeout: %w", err)
 	}
 	if _, err := time.ParseDuration(r.SoakTime); err != nil {
 		return fmt.Errorf("soak_time: %w", err)

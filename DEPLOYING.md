@@ -13,11 +13,12 @@ sequenceDiagram
     participant W as Deployer worker
     participant H as App host
     GHA->>GHA: release.yml: test, build, push image (pinned by digest)
-    GHA->>T: temporal workflow start DeployWorkflow
+    GHA->>T: signal-with-start ReleaseQueueWorkflow (one per app)
+    Note over T,W: runs one DeployWorkflow at a time, newest release next
     T->>W: workflow and activity tasks
     loop each target, in order
         opt require_approval
-            W-->>W: wait up to 72h for the "approve" Update (approve.yml or CLI)
+            W-->>W: wait for the "approve" Update (approve.yml or CLI)
         end
         W->>GHA: dispatch deploy.yml (action=deploy), then poll the run
         GHA->>H: SSH: compose-deploy.sh deploy
@@ -35,9 +36,11 @@ That's actions mode. In local mode the worker runs `compose-deploy.sh` on the ho
 
 | File | What it does |
 | --- | --- |
-| `.github/workflows/release.yml` | On push to main: test, build and push to GHCR, then `temporal workflow start`. Finishes in minutes. |
+| `.github/workflows/release.yml` | On push to main: test, build and push to GHCR, then hand the release to the app's queue in Temporal. Finishes in minutes. |
 | `.github/workflows/deploy.yml` | One deploy or rollback of one environment over SSH. DeployWorkflow dispatches it. |
 | `.github/workflows/approve.yml` | Approve or reject a held target from the Actions tab. |
+| `.github/workflows/deployer-test.yml` | Tests the deployer when `deployer/` changes, including replays of recorded rollouts. |
+| `deployer/workflows/queue.go` | `ReleaseQueueWorkflow`: one per app, rolls out one release at a time, always the newest next. |
 | `deployer/workflows/deploy.go` | `DeployWorkflow`: approval gate, deploy, verify, soak, rollback, commit statuses. |
 | `deployer/activities/` | GitHub API calls (dispatch, poll a run, commit status), health checks, local compose. |
 | `deployer/scripts/compose-deploy.sh` | The actual deploy and rollback on the host. Safe to repeat. |
@@ -73,9 +76,13 @@ TEMPORAL_API_KEY=... GITHUB_TOKEN=... go run ./cmd/worker
 ```
 For a long-running worker, build the image (`docker build -t ghcr.io/<you>/deployer deployer/`) and run it with `docker-compose.deployer.yml`. For local mode it needs the Docker socket and the app's directory, mounted at the same path as on the host.
 
+In local mode the host sets its own rules, because the image and the approval setting arrive with the release:
+- `ALLOWED_IMAGE` (required): the one image repository this worker may deploy, always by digest. This also stops another app's release from replacing this one if it lands on the wrong queue.
+- `REQUIRE_APPROVAL=true`: refuse a release that nobody approved, even if `DEPLOY_TARGETS` forgot `require_approval`. This catches mistakes, not a stolen Temporal key: a key that can start a rollout can also approve it.
+
 **4. Repository settings** (Settings > Secrets and variables > Actions):
 - Secret `TEMPORAL_API_KEY`.
-- Variables `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `DEPLOY_MODE` (`actions` or `local`), `DEPLOY_TARGETS`, and optionally `APP_NAME` (defaults to the repo name). For one environment on the NAS (`127.0.0.1` works because `docker-compose.deployer.yml` gives the worker host networking; use the host port from the app's `.env`):
+- Variables `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `DEPLOY_MODE` (`actions` or `local`), `DEPLOY_TARGETS`, and optionally `APP_NAME` (defaults to the repo name) and `DEPLOY_TASK_QUEUE` (defaults to `deployments`). For one environment on the NAS (`127.0.0.1` works because `docker-compose.deployer.yml` gives the worker host networking; use the host port from the app's `.env`):
   ```json
   [{"name": "nas", "health_url": "http://127.0.0.1:8080/api/health"}]
   ```
@@ -94,6 +101,14 @@ New GHCR packages are private, so either make the package public or give whoever
 
 **6. Push to main.** The release run's summary shows the workflow ID: `deploy-<app>-<commit sha>`.
 
+## Add another app
+
+Each app gets its own worker and its own task queue. A queue name that doesn't match on both sides isn't an error in Temporal, the release just waits.
+1. Copy `.github/` and `deployer/` into its repo.
+2. Repository variable `DEPLOY_TASK_QUEUE`, for example `deployments-habits`, next to the ones in step 4.
+3. On the host, `TASK_QUEUE` in `deployer/.env` with the same value, plus `COMPOSE_PROJECT_NAME=<app>-deployer`: without it, a second `deployer` folder would replace the first app's worker.
+4. In `docker-compose.deployer.yml`, the app's `COMPOSE_SERVICE` and `ALLOWED_IMAGE`, and an `image:` name of its own for the worker.
+
 ## Day to day
 
 - **Approve:** run `approve.yml` from the Actions tab, or
@@ -103,19 +118,24 @@ New GHCR packages are private, so either make the package public or give whoever
   ```
   An Update, rather than a Signal, so a wrong target or a duplicate decision is refused on the spot.
 - **Status:** `temporal workflow query --workflow-id deploy-<app>-<sha> --name status`
-- **Stop a rollout:** `temporal workflow cancel --workflow-id deploy-<app>-<sha>`. The target in progress is rolled back first.
-- **Redeploy a commit:** re-run `release.yml`. While that commit's rollout is still going, the re-run attaches to it instead of starting a second one.
+- **Stop a rollout:** `temporal workflow cancel --workflow-id deploy-<app>-<sha>`. A deploy in progress stops first (a running image pull within about a minute) and is then rolled back. The queue goes on to the next release, if there is one.
+- **Several releases:** they roll out one at a time. A newer one replaces one that hasn't started, and stops one that's still waiting for approval (it ends as `superseded`), so after several merges, approve the newest and it brings all of them. A release that nobody answers keeps waiting: there is no time limit. See what's running and what's next with
+  `temporal workflow query --workflow-id release-queue-<app> --name queue`
+- **Stop everything:** `temporal workflow cancel --workflow-id release-queue-<app>`. The next push starts a new queue.
+- **Redeploy a commit:** re-run `release.yml`. While that commit's rollout is still going, the re-run changes nothing.
 
 ## Changing the workflow code
 
-A rollout can sit waiting for approval for days, and a waiting workflow replays its history on whatever code the worker is running. Before you deploy a change to `DeployWorkflow`, either check that nothing is waiting:
+A rollout waits for approval for as long as it takes, and a waiting workflow replays its history on whatever code the worker is running. Before you deploy a change to `DeployWorkflow`, either check that nothing is waiting:
 ```sh
 temporal workflow list --query 'WorkflowType="DeployWorkflow" AND ExecutionStatus="Running"'
 ```
-or guard the change with `workflow.GetVersion`, or run the worker with Worker Versioning (pinned) so each rollout stays on the build it started on. Activity code can change freely. And don't let the deployer deploy itself: if a bad build breaks it, nothing is left to roll it back.
+or guard the change with `workflow.GetVersion`. `go test ./...` replays the recorded rollouts in `deployer/workflows/testdata/` and fails if a change would break one like them; `deployer-test.yml` runs it on every pull request that touches `deployer/`. (Temporal's first choice, Worker Versioning, needs the old and new worker running side by side until the old rollouts finish, which isn't worth it for one container on a NAS.) Activity code can change freely. And don't let the deployer deploy itself: if a bad build breaks it, nothing is left to roll it back.
+
+**Order matters when `release.yml` changes too:** update the worker on the host first, then merge. A release that needs a workflow the worker doesn't have yet waits until the worker is updated.
 
 ## Known limits
 
-- **Overlapping releases.** Each commit gets its own workflow, so two quick pushes can interleave on a target. `deploy.yml`'s concurrency group runs one job per environment at a time, but GitHub keeps only one pending run per group and cancels an older pending one. The fix: one long-lived workflow per app that queues releases (started with signal-with-start) and always rolls out the newest.
+- **Rollouts from before the queue.** One that was already waiting when the worker was updated to `ReleaseQueueWorkflow` can still be approved, but the queue doesn't know about it. Approve or reject it before the next release.
 - **Duplicate dispatch.** If a dispatch's response is lost and the retry can't see the new run in the list yet, a second run can start. Deploys are idempotent, so the cost is a wasted job.
 - **The Docker socket** gives the local-mode worker root on the host. Running the worker binary as a service in the `docker` group is no safer. Keep that host's Temporal API key and GitHub token scoped to this one app.

@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 
 	"deployer/activities"
 )
@@ -131,11 +132,30 @@ func TestApprovalForTheWrongTargetIsRefused(t *testing.T) {
 			OnComplete: func(any, error) {},
 		})
 	}, time.Minute)
+	// The refusal changes nothing: it goes on waiting, however long that takes.
+	env.RegisterDelayedCallback(func() {
+		approve(env, Approval{Target: "production", Approve: true, By: "saketh"}, &testsuite.TestUpdateCallback{
+			OnAccept:   func() {},
+			OnReject:   func(err error) { t.Errorf("approval refused: %v", err) },
+			OnComplete: func(any, error) {},
+		})
+	}, 90*24*time.Hour)
 
 	env.ExecuteWorkflow(DeployWorkflow, request(Target{Name: "production", RequireApproval: true}))
 
 	require.Error(t, refused)
-	// No valid decision ever arrives, so the 72h approval window runs out.
+	var status DeployStatus
+	require.NoError(t, env.GetWorkflowResult(&status))
+	require.Equal(t, "deployed", status.Steps[0].Outcome)
+	require.Len(t, *dispatched, 1)
+}
+
+func TestARolloutFromBeforeTheChangeKeepsItsTimer(t *testing.T) {
+	env, dispatched := newEnv()
+	env.OnGetVersion("wait-without-timeout", workflow.DefaultVersion, workflow.Version(1)).Return(workflow.DefaultVersion)
+
+	env.ExecuteWorkflow(DeployWorkflow, request(Target{Name: "production", RequireApproval: true}))
+
 	var status DeployStatus
 	require.NoError(t, env.GetWorkflowResult(&status))
 	require.Equal(t, "approval-timeout", status.Steps[0].Outcome)

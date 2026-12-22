@@ -36,7 +36,7 @@ jobs:
   decide:
     runs-on: ubuntu-latest
     steps:
-      - uses: temporalio/setup-temporal@v0
+      - uses: temporalio/setup-temporal@1059a504f87e7fa2f385e3fa40d1aa7e62f1c6ca # v0
 
       - name: Send the decision to DeployWorkflow
         env:
