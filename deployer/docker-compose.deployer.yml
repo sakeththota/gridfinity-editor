@@ -13,13 +13,17 @@ services:
     # Host networking, so a health_url of http://127.0.0.1:<port>/... reaches the
     # app's published port instead of this container's own loopback.
     network_mode: host
+    # On stop, the worker gets a minute to finish replacing the app's container.
+    stop_grace_period: 90s
     environment:
       TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS} # <namespace>.<account>.tmprl.cloud:7233
       TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE} # <namespace>.<account>
       TEMPORAL_API_KEY: ${TEMPORAL_API_KEY} # Temporal Cloud API key of the deployer's service account
       # Base of the links on deploy/<target> commit statuses.
       TEMPORAL_UI_URL: ${TEMPORAL_UI_URL:-}
-      TASK_QUEUE: deployments
+      # One queue per app and host. It must match the repository variable
+      # DEPLOY_TASK_QUEUE (also "deployments" when unset).
+      TASK_QUEUE: ${TASK_QUEUE:-deployments}
       # Fine-grained token on the app repo: Actions and Commit statuses, read and write.
       GITHUB_TOKEN: ${DEPLOYER_GITHUB_TOKEN}
       # Local mode: the directory with the app's docker-compose.yml. It's
@@ -29,6 +33,10 @@ services:
       #   docker inspect gridfinity-layout-editor --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}'
       COMPOSE_DIR: ${APP_DIR}
       COMPOSE_SERVICE: gridfinity
+      # This host's own rules, whatever a release asks for: the one image it may
+      # run (always by digest), and that somebody approved it.
+      ALLOWED_IMAGE: ghcr.io/sakeththota/gridfinity-editor
+      REQUIRE_APPROVAL: "true"
     volumes:
       # The Docker socket is root-equivalent on the host. See README.md.
       - /var/run/docker.sock:/var/run/docker.sock

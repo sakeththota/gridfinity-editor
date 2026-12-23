@@ -9,6 +9,8 @@
 //	GITHUB_APP_PRIVATE_KEY_FILE                             GitHub App credentials (preferred)
 //	GITHUB_TOKEN                                            or a fine-grained token
 //	COMPOSE_DIR, COMPOSE_SERVICE, COMPOSE_SCRIPT            local mode only
+//	ALLOWED_IMAGE                                           local mode: the image repository this host may deploy
+//	REQUIRE_APPROVAL                                        local mode: "true" refuses unapproved deploys
 package main
 
 import (
@@ -44,6 +46,15 @@ func main() {
 		opts.Credentials = client.NewAPIKeyStaticCredentials(key)
 		uiURL = env("TEMPORAL_UI_URL", "https://cloud.temporal.io")
 	}
+	composeDir, allowedImage := os.Getenv("COMPOSE_DIR"), os.Getenv("ALLOWED_IMAGE")
+	if composeDir != "" && allowedImage == "" {
+		log.Fatalln("Set ALLOWED_IMAGE to the image this host may deploy, for example ghcr.io/you/app")
+	}
+	requireApproval, err := strconv.ParseBool(env("REQUIRE_APPROVAL", "false"))
+	if err != nil {
+		log.Fatalln("REQUIRE_APPROVAL must be true or false:", err)
+	}
+
 	c := dialUntilUp(opts)
 	defer c.Close()
 
@@ -56,16 +67,23 @@ func main() {
 	}
 
 	taskQueue := env("TASK_QUEUE", workflows.TaskQueue)
-	w := worker.New(c, taskQueue, worker.Options{})
+	w := worker.New(c, taskQueue, worker.Options{
+		// On shutdown, let a container switch in progress finish.
+		// docker-compose.deployer.yml's stop_grace_period must be longer.
+		WorkerStopTimeout: time.Minute,
+	})
+	w.RegisterWorkflow(workflows.ReleaseQueueWorkflow)
 	w.RegisterWorkflow(workflows.DeployWorkflow)
 	w.RegisterActivity(&activities.Activities{
-		GitHub:         gh,
-		HTTP:           &http.Client{Timeout: 10 * time.Second},
-		TemporalUIURL:  uiURL,
-		Namespace:      opts.Namespace,
-		ComposeScript:  env("COMPOSE_SCRIPT", "/usr/local/share/deployer/compose-deploy.sh"),
-		ComposeDir:     os.Getenv("COMPOSE_DIR"),
-		ComposeService: env("COMPOSE_SERVICE", "app"),
+		GitHub:          gh,
+		HTTP:            &http.Client{Timeout: 10 * time.Second},
+		TemporalUIURL:   uiURL,
+		Namespace:       opts.Namespace,
+		ComposeScript:   env("COMPOSE_SCRIPT", "/usr/local/share/deployer/compose-deploy.sh"),
+		ComposeDir:      composeDir,
+		ComposeService:  env("COMPOSE_SERVICE", "app"),
+		AllowedImage:    allowedImage,
+		RequireApproval: requireApproval,
 	})
 
 	log.Printf("Deployer worker polling task queue %q in namespace %q", taskQueue, opts.Namespace)

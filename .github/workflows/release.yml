@@ -1,13 +1,16 @@
 # Push to main: test, build and push the image, then hand the rollout to
 # Temporal. This job finishes in a minute or two; the rollout itself (deploys,
 # health checks, approval, rollback) runs in DeployWorkflow and reports back as
-# deploy/<target> commit statuses.
+# deploy/<target> commit statuses. ReleaseQueueWorkflow runs those rollouts one
+# at a time, always the newest next.
 #
 # Repository settings this reads:
 #   secrets.TEMPORAL_API_KEY     API key of a namespace-scoped service account
 #   vars.TEMPORAL_ADDRESS        <namespace>.<account>.tmprl.cloud:7233
 #   vars.TEMPORAL_NAMESPACE      <namespace>.<account>
 #   vars.APP_NAME                optional, defaults to the repo name
+#   vars.DEPLOY_TASK_QUEUE       optional, defaults to "deployments"; must match the
+#                                worker's TASK_QUEUE. Give every app its own.
 #   vars.DEPLOY_MODE             "actions" or "local"
 #   vars.DEPLOY_TARGETS          JSON array, for example:
 #     [{"name":"staging","health_url":"https://staging.example.com/api/health"},
@@ -41,15 +44,15 @@ jobs:
     outputs:
       image: ${{ steps.pin.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # App-specific. For gridfinity-editor:
       - name: Test
         run: python3 -m unittest discover -s tests
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -61,7 +64,7 @@ jobs:
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: true
@@ -75,18 +78,19 @@ jobs:
         run: echo "image=${{ steps.name.outputs.name }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
 
   handoff:
-    name: Start DeployWorkflow
+    name: Queue the rollout
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: temporalio/setup-temporal@v0
+      - uses: temporalio/setup-temporal@1059a504f87e7fa2f385e3fa40d1aa7e62f1c6ca # v0
 
-      - name: Start the rollout in Temporal
+      - name: Hand the release to Temporal
         env:
           TEMPORAL_ADDRESS: ${{ vars.TEMPORAL_ADDRESS }}
           TEMPORAL_NAMESPACE: ${{ vars.TEMPORAL_NAMESPACE }}
           TEMPORAL_API_KEY: ${{ secrets.TEMPORAL_API_KEY }}
           IMAGE: ${{ needs.build.outputs.image }}
+          TASK_QUEUE: ${{ vars.DEPLOY_TASK_QUEUE || 'deployments' }}
           MODE: ${{ vars.DEPLOY_MODE || 'actions' }}
           TARGETS: ${{ vars.DEPLOY_TARGETS }}
         run: |
@@ -101,15 +105,16 @@ jobs:
             '{app: $app, repo: $repo, commit_sha: $sha, image: $image,
               mode: $mode, ref: $ref, targets: $targets}')
 
-          # One workflow per commit. UseExisting makes a re-run of this job
-          # attach to a rollout that's still going instead of starting another.
+          # One queue per app: this starts it, or adds to the one that's running.
+          # The queue runs DeployWorkflow once per commit, under this ID.
           workflow_id="deploy-${APP}-${GITHUB_SHA}"
-          temporal workflow start \
-            --type DeployWorkflow \
-            --task-queue deployments \
-            --workflow-id "$workflow_id" \
-            --id-conflict-policy UseExisting \
-            --input "$input"
+          temporal workflow signal-with-start \
+            --type ReleaseQueueWorkflow \
+            --task-queue "$TASK_QUEUE" \
+            --workflow-id "release-queue-${APP}" \
+            --input '{}' \
+            --signal-name release \
+            --signal-input "$input"
 
           {
             echo "### Rollout handed to Temporal"

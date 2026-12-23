@@ -33,6 +33,11 @@ type Activities struct {
 	ComposeScript  string
 	ComposeDir     string
 	ComposeService string
+	// AllowedImage is the one image repository RunCompose may deploy, for
+	// example ghcr.io/owner/app. RequireApproval refuses deploys that nobody
+	// approved, whatever the release asked for.
+	AllowedImage    string
+	RequireApproval bool
 }
 
 func splitRepo(full string) (string, string, error) {
